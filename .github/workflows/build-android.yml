@@ -2,105 +2,70 @@ name: Build Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write   # dibutuhkan untuk membuat GitHub Release saat push tag
-
-env:
-  # Opsional: isi secrets di Settings > Secrets and variables > Actions
-  # untuk menghasilkan APK release yang ditandatangani.
-  KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
-  KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-  KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-  KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+  contents: write   # dibutuhkan untuk membuat Release (sumber fitur update dalam game)
 
 jobs:
-  android:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    env:
+      DAXIA_BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: "17"
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - uses: android-actions/setup-android@v3
 
-      - name: Generate Android project
-        run: npx cap add android
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
 
-      - name: Generate icons & splash
-        run: npx capacitor-assets generate --android --assetPath assets
-
-      - name: Apply native tweaks (landscape + fullscreen)
+      # Jika ada secret KEYSTORE_BASE64 (opsional), pakai kunci pribadi; kalau tidak, pakai app/dexia.keystore.
+      - name: Siapkan kunci tanda tangan
         run: |
-          set -e
-          MANIFEST=android/app/src/main/AndroidManifest.xml
-          STYLES=android/app/src/main/res/values/styles.xml
-
-          # Kunci orientasi landscape (bisa dibalik kiri/kanan)
-          sed -i 's|android:name=".MainActivity"|android:name=".MainActivity"\n            android:screenOrientation="sensorLandscape"|' "$MANIFEST"
-
-          # Pakai area notch/cutout, tema fullscreen
-          sed -i '/<style name="AppTheme.NoActionBar"/a\        <item name="android:windowFullscreen">true</item>\n        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>' "$STYLES"
-
-          # Immersive mode
-          cp android-overrides/MainActivity.java android/app/src/main/java/com/feynjf/daxia/MainActivity.java
-
-
-      - name: Sync web assets
-        run: npx cap sync android
-
-      - name: Build debug APK
-        working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
-
-      - name: Build signed release APK (jika keystore ada)
-        if: env.KEYSTORE_B64 != ''
-        working-directory: android
-        run: |
-          set -e
-          ./gradlew assembleRelease --no-daemon
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          UNSIGNED=app/build/outputs/apk/release/app-release-unsigned.apk
-          "$BT/zipalign" -v -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" sign \
-            --ks "$RUNNER_TEMP/release.jks" \
-            --ks-pass "pass:$KEYSTORE_PASS" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASS" \
-            --out app/build/outputs/apk/release/WorldOfDaxia-release.apk \
-            "$RUNNER_TEMP/aligned.apk"
-
-      - name: Rename outputs
-        run: |
-          mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/WorldOfDaxia-debug.apk
-          if [ -f android/app/build/outputs/apk/release/WorldOfDaxia-release.apk ]; then
-            cp android/app/build/outputs/apk/release/WorldOfDaxia-release.apk dist/
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "DAXIA_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> $GITHUB_ENV
+            echo "DAXIA_KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
+            echo "DAXIA_KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
+            echo "DAXIA_KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
           fi
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Build APK rilis
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Beri nama APK (versionCode ada di nama file, dipakai pengecek update)
+        id: apk
+        run: |
+          VERSION_NAME=$(grep -oP 'appVersionName = "\K[^"]+' app/build.gradle.kts)
+          CODE=$((3400 + ${{ github.run_number }}))
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/WorldOfDaxia-v${VERSION_NAME}-c${CODE}.apk"
+          echo "name=${VERSION_NAME}" >> $GITHUB_OUTPUT
+          echo "code=${CODE}" >> $GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
         with:
           name: WorldOfDaxia-apk
           path: dist/*.apk
 
-      - name: Publish GitHub Release (saat push tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Terbitkan Release (agar update dalam game bisa mengunduh)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.apk.outputs.name }}-b${{ github.run_number }}
+          name: World of Daxia ${{ steps.apk.outputs.name }} (build ${{ github.run_number }})
+          body: |
+            World of Daxia ${{ steps.apk.outputs.name }}
+            Build ${{ github.run_number }} · versionCode ${{ steps.apk.outputs.code }}
+            Perbarui lewat Pengaturan → Cek pembaruan di dalam game.
           files: dist/*.apk
+          make_latest: true
           
