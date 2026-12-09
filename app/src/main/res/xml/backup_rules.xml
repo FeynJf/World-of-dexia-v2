@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Salinan data akun/progres game ikut dicadangkan Android. -->
+    <include domain="file" path="save/" />
+    <exclude domain="cache" path="." />
+</full-backup-content>
